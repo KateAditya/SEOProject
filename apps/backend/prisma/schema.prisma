@@ -1,0 +1,402 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// USER MANAGEMENT & AUTHENTICATION
+// ============================================================================
+
+model User {
+  id                    String                @id @default(cuid())
+  email                 String                @unique
+  emailVerified         DateTime?
+  password              String
+  firstName             String?
+  lastName              String?
+  avatar                String?
+  isActive              Boolean               @default(true)
+  lastLogin             DateTime?
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  sessions              Session[]
+  apiKeys               APIKey[]
+  auditLogs             AuditLog[]            @relation("AuditLogUser")
+  organizationMembers   OrganizationMember[]
+  workspaceMembers      WorkspaceMember[]
+  notifications         Notification[]
+  userPreferences       UserPreferences[]
+  featureFlagAccess     FeatureFlagAccess[]
+
+  @@index([email])
+  @@index([createdAt])
+}
+
+model Session {
+  id                    String                @id @default(cuid())
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token                 String                @unique
+  refreshToken          String?               @unique
+  refreshTokenExpiresAt DateTime?
+  expiresAt             DateTime
+  ipAddress             String?
+  userAgent             String?
+  isRevoked             Boolean               @default(false)
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  @@index([userId])
+  @@index([token])
+  @@index([expiresAt])
+}
+
+// ============================================================================
+// ORGANIZATION & MULTI-TENANCY
+// ============================================================================
+
+model Organization {
+  id                    String                @id @default(cuid())
+  name                  String
+  slug                  String                @unique
+  logo                  String?
+  description           String?
+  website               String?
+  isActive              Boolean               @default(true)
+  billingEmail          String?
+  subscriptionTier      String                @default("free") // free, pro, enterprise
+  subscriptionStartDate DateTime?
+  subscriptionEndDate   DateTime?
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  members               OrganizationMember[]
+  workspaces            Workspace[]
+  teams                 Team[]
+  auditLogs             AuditLog[]            @relation("AuditLogOrganization")
+
+  @@index([slug])
+  @@index([createdAt])
+}
+
+model OrganizationMember {
+  id                    String                @id @default(cuid())
+  organizationId        String
+  organization          Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role                  String                @default("member") // org-level role: owner, admin, member
+  joinedAt              DateTime              @default(now())
+  invitedAt             DateTime?
+  invitedBy             String?
+
+  @@unique([organizationId, userId])
+  @@index([organizationId])
+  @@index([userId])
+}
+
+// ============================================================================
+// WORKSPACE & PROJECT MANAGEMENT
+// ============================================================================
+
+model Workspace {
+  id                    String                @id @default(cuid())
+  organizationId        String
+  organization          Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name                  String
+  slug                  String
+  description           String?
+  icon                  String?
+  isActive              Boolean               @default(true)
+  aiQuotaLimit          Int                   @default(10000) // monthly AI request limit
+  aiQuotaUsed           Int                   @default(0)
+  aiQuotaResetDate      DateTime?
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  members               WorkspaceMember[]
+  teams                 Team[]
+  apiKeys               APIKey[]
+  auditLogs             AuditLog[]            @relation("AuditLogWorkspace")
+  notifications         Notification[]
+  userPreferences       UserPreferences[]
+
+  @@unique([organizationId, slug])
+  @@index([organizationId])
+  @@index([createdAt])
+}
+
+model WorkspaceMember {
+  id                    String                @id @default(cuid())
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role                  String                @default("member") // workspace-level role
+  joinedAt              DateTime              @default(now())
+  invitedAt             DateTime?
+  invitedBy             String?
+
+  @@unique([workspaceId, userId])
+  @@index([workspaceId])
+  @@index([userId])
+}
+
+// ============================================================================
+// TEAM MANAGEMENT
+// ============================================================================
+
+model Team {
+  id                    String                @id @default(cuid())
+  organizationId        String
+  organization          Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name                  String
+  description           String?
+  isActive              Boolean               @default(true)
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  members               TeamMember[]
+
+  @@index([organizationId])
+  @@index([workspaceId])
+}
+
+model TeamMember {
+  id                    String                @id @default(cuid())
+  teamId                String
+  team                  Team                  @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  userId                String
+  user                  User                  @relation("TeamMember", fields: [userId], references: [id], onDelete: Cascade)
+  role                  String                @default("member")
+  joinedAt              DateTime              @default(now())
+
+  @@unique([teamId, userId])
+  @@index([teamId])
+  @@index([userId])
+}
+
+// ============================================================================
+// ROLE & PERMISSION SYSTEM
+// ============================================================================
+
+model Role {
+  id                    String                @id @default(cuid())
+  name                  String                @unique
+  displayName           String
+  description           String?
+  scope                 String                // "organization" or "workspace"
+  isSystem              Boolean               @default(false) // true for built-in roles
+  isActive              Boolean               @default(true)
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  permissions           RolePermission[]
+
+  @@index([scope])
+}
+
+model Permission {
+  id                    String                @id @default(cuid())
+  name                  String                @unique
+  displayName           String
+  description           String?
+  resource              String                // e.g., "audit", "report", "user", "organization"
+  action                String                // e.g., "read", "create", "update", "delete"
+  scope                 String?               // "organization", "workspace", or null for global
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  roles                 RolePermission[]
+
+  @@unique([resource, action, scope])
+  @@index([resource])
+}
+
+model RolePermission {
+  id                    String                @id @default(cuid())
+  roleId                String
+  role                  Role                  @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permissionId          String
+  permission            Permission            @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permissionId])
+  @@index([roleId])
+}
+
+// ============================================================================
+// API KEYS & INTEGRATIONS
+// ============================================================================
+
+model APIKey {
+  id                    String                @id @default(cuid())
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name                  String
+  key                   String                @unique
+  lastUsedAt            DateTime?
+  expiresAt             DateTime?
+  isRevoked             Boolean               @default(false)
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  @@index([userId])
+  @@index([workspaceId])
+  @@index([key])
+}
+
+// ============================================================================
+// FEATURE FLAGS & SYSTEM CONFIGURATION
+// ============================================================================
+
+model FeatureFlag {
+  id                    String                @id @default(cuid())
+  name                  String                @unique
+  displayName           String
+  description           String?
+  type                  String                // "rollout", "beta", "plan_based", "admin_toggle"
+  isEnabled             Boolean               @default(false)
+  rolloutPercentage     Int                   @default(0) // 0-100 for gradual rollout
+  minimumTier           String?               // minimum subscription tier required
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  userAccess            FeatureFlagAccess[]
+
+  @@index([isEnabled])
+}
+
+model FeatureFlagAccess {
+  id                    String                @id @default(cuid())
+  flagId                String
+  flag                  FeatureFlag           @relation(fields: [flagId], references: [id], onDelete: Cascade)
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  hasAccess             Boolean               @default(true)
+  grantedAt             DateTime              @default(now())
+
+  @@unique([flagId, userId])
+  @@index([flagId])
+  @@index([userId])
+}
+
+// ============================================================================
+// NOTIFICATIONS
+// ============================================================================
+
+model Notification {
+  id                    String                @id @default(cuid())
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  type                  String                // "audit_complete", "workflow_update", "billing_alert", "system"
+  title                 String
+  message               String
+  metadata              Json?                 // Additional context (links, IDs, etc.)
+  isRead                Boolean               @default(false)
+  readAt                DateTime?
+  createdAt             DateTime              @default(now())
+  expiresAt             DateTime?
+
+  @@index([userId])
+  @@index([workspaceId])
+  @@index([isRead])
+}
+
+// ============================================================================
+// USER PREFERENCES & PERSONALIZATION
+// ============================================================================
+
+model UserPreferences {
+  id                    String                @id @default(cuid())
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  
+  // Dashboard & UI Preferences
+  theme                 String                @default("light") // light, dark, auto
+  sidebarCollapsed      Boolean               @default(false)
+  defaultLayout         String?               // dashboard, grid, list
+  
+  // Onboarding
+  onboardingCompleted   Boolean               @default(false)
+  onboardingStep        Int                   @default(0)
+  
+  // AI Preferences (prepared for Phase 2)
+  aiToneOfVoice         String?               // professional, casual, formal
+  aiContentStyle        String?               // detailed, concise, balanced
+  aiDefaultLanguage     String                @default("en")
+  
+  // Notifications
+  notificationEmails    Boolean               @default(true)
+  notificationInApp     Boolean               @default(true)
+  
+  // Default Settings
+  defaultTeamId         String?
+  defaultCurrency       String                @default("USD")
+  
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  @@unique([userId, workspaceId])
+  @@index([userId])
+  @@index([workspaceId])
+}
+
+// ============================================================================
+// AUDIT LOGGING
+// ============================================================================
+
+model AuditLog {
+  id                    String                @id @default(cuid())
+  userId                String
+  user                  User                  @relation("AuditLogUser", fields: [userId], references: [id], onDelete: SetNull)
+  organizationId        String?
+  organization          Organization?        @relation("AuditLogOrganization", fields: [organizationId], references: [id], onDelete: SetNull)
+  workspaceId           String?
+  workspace             Workspace?            @relation("AuditLogWorkspace", fields: [workspaceId], references: [id], onDelete: SetNull)
+  
+  // Audit Details
+  action                String                // create, update, delete, login, logout, etc.
+  resource              String                // user, organization, workspace, audit, etc.
+  resourceId            String?               // ID of the affected resource
+  resourceName          String?               // Name/display of the affected resource
+  
+  // Changes Tracking
+  changes               Json?                 // { before, after } format
+  metadata              Json?                 // Additional context
+  
+  // Request Info
+  ipAddress             String?
+  userAgent             String?
+  
+  createdAt             DateTime              @default(now())
+
+  @@index([userId])
+  @@index([organizationId])
+  @@index([workspaceId])
+  @@index([action])
+  @@index([resource])
+  @@index([createdAt])
+}
