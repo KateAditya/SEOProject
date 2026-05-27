@@ -36,6 +36,8 @@ model User {
   notifications         Notification[]
   userPreferences       UserPreferences[]
   featureFlagAccess     FeatureFlagAccess[]
+  aiJobs                AIJob[]
+  workflowExecutions    WorkflowExecution[]
 
   @@index([email])
   @@index([createdAt])
@@ -131,6 +133,14 @@ model Workspace {
   auditLogs             AuditLog[]            @relation("AuditLogWorkspace")
   notifications         Notification[]
   userPreferences       UserPreferences[]
+  aiJobs                AIJob[]
+  aiUsage               AIUsage?
+  aiQuotaLimitModel     AIQuotaLimit? @relation(name: "AIQuotaLimitWorkspace")
+  tokenLogs             TokenUsageLog[]
+  errorLogs             AIErrorLog[]
+  promptTemplates       PromptTemplate[]
+  workflows             AIWorkflow[]
+  workflowExecutions    WorkflowExecution[]
 
   @@unique([organizationId, slug])
   @@index([organizationId])
@@ -400,3 +410,469 @@ model AuditLog {
   @@index([resource])
   @@index([createdAt])
 }
+
+// ============================================================================
+// AI INFRASTRUCTURE & ORCHESTRATION
+// ============================================================================
+
+model AIProvider {
+  id                    String                @id @default(cuid())
+  name                  String                // "openai", "anthropic", "deepseek"
+  displayName           String
+  description           String?
+  apiKey                String                @db.Text // Encrypted
+  apiBaseUrl            String?
+  isActive              Boolean               @default(true)
+  isHealthy             Boolean               @default(true)
+  
+  // Rate limiting
+  requestsPerMinute     Int                   @default(3000)
+  tokensPerMinute       Int                   @default(90000)
+  
+  // Configuration
+  config                Json?                 // Provider-specific config
+  
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  models                AIModel[]
+  jobs                  AIJob[]
+  health                AIProviderHealth?
+
+  @@unique([name])
+  @@index([isActive])
+  @@index([isHealthy])
+}
+
+model AIModel {
+  id                    String                @id @default(cuid())
+  providerId            String
+  provider              AIProvider            @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  
+  modelId               String                // "gpt-4", "claude-3-opus", "deepseek-v2.5"
+  displayName           String
+  description           String?
+  
+  // Capabilities
+  maxTokens             Int
+  contextWindow         Int                   @default(4096)
+  supportsVision        Boolean               @default(false)
+  supportsStreaming     Boolean               @default(true)
+  supportsFunctionCalls Boolean               @default(false)
+  
+  // Pricing (per 1k tokens)
+  inputCostPer1kTokens  Decimal               @db.Decimal(10, 6)
+  outputCostPer1kTokens Decimal               @db.Decimal(10, 6)
+  
+  // Status
+  isActive              Boolean               @default(true)
+  releaseDate           DateTime?
+  deprecatedDate        DateTime?
+  
+  // Metadata
+  metadata              Json?
+  
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  jobs                  AIJob[]
+
+  @@unique([providerId, modelId])
+  @@index([providerId])
+  @@index([isActive])
+}
+
+model AIJob {
+  id                    String                @id @default(cuid())
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  // Provider & Model Selection
+  providerId            String
+  provider              AIProvider            @relation(fields: [providerId], references: [id])
+  modelId               String
+  model                 AIModel               @relation(fields: [modelId], references: [id])
+  
+  // Job Details
+  type                  String                // "text_generation", "analysis", "optimization", etc.
+  status                String                @default("queued") // queued, processing, streaming, completed, failed, retrying, cancelled
+  priority              String                @default("normal") // low, normal, high, urgent
+  
+  // Input & Configuration
+  prompt                String                @db.Text
+  variables             Json?
+  temperature           Float                 @default(0.7)
+  maxTokens             Int?
+  topP                  Float?
+  frequencyPenalty      Float?
+  presencePenalty       Float?
+  
+  // Streaming
+  isStreaming           Boolean               @default(false)
+  streamStartedAt       DateTime?
+  
+  // Output & Tracking
+  output                String?               @db.Text
+  inputTokens           Int?
+  outputTokens          Int?
+  costUSD               Decimal?              @db.Decimal(10, 6)
+  
+  // Error & Retry
+  errorMessage          String?               @db.Text
+  retryCount            Int                   @default(0)
+  maxRetries            Int                   @default(3)
+  failedAt              DateTime?
+  
+  // Timing
+  createdAt             DateTime              @default(now())
+  startedAt             DateTime?
+  completedAt           DateTime?
+  
+  // Relations
+  responses             AIResponse[]
+  executions            AIJobExecution[]
+  tokenLogs             TokenUsageLog[]
+  errorLogs             AIErrorLog[]
+  promptExecution       PromptExecution?
+
+  @@index([workspaceId])
+  @@index([userId])
+  @@index([providerId])
+  @@index([status])
+  @@index([priority])
+  @@index([createdAt])
+}
+
+model AIJobExecution {
+  id                    String                @id @default(cuid())
+  jobId                 String
+  job                   AIJob                 @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  
+  // Execution tracking
+  executionNumber       Int
+  startedAt             DateTime              @default(now())
+  completedAt           DateTime?
+  durationMs            Int?
+  
+  // Provider response
+  providerResponse      Json?
+  rawResponse           String?               @db.Text
+  
+  // Status
+  status                String                // success, failed, timeout, rate_limited
+  errorCode             String?
+  errorMessage          String?
+  
+  createdAt             DateTime              @default(now())
+
+  @@index([jobId])
+  @@index([status])
+}
+
+model AIResponse {
+  id                    String                @id @default(cuid())
+  jobId                 String
+  job                   AIJob                 @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  
+  // Response details
+  content               String                @db.Text
+  contentType           String                @default("text") // text, json, markdown
+  
+  // Metadata
+  metadata              Json?
+  
+  createdAt             DateTime              @default(now())
+
+  @@index([jobId])
+}
+
+model AIUsage {
+  id                    String                @id @default(cuid())
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  
+  // Monthly tracking
+  month                 DateTime
+  totalTokensUsed       Int                   @default(0)
+  totalCostUSD          Decimal               @db.Decimal(12, 6) @default(0)
+  
+  // By provider
+  openaiTokens          Int                   @default(0)
+  openaiCost            Decimal               @db.Decimal(12, 6) @default(0)
+  anthropicTokens       Int                   @default(0)
+  anthropicCost         Decimal               @db.Decimal(12, 6) @default(0)
+  deepseekTokens        Int                   @default(0)
+  deepseekCost          Decimal               @db.Decimal(12, 6) @default(0)
+  
+  // Job counts
+  totalJobs             Int                   @default(0)
+  failedJobs            Int                   @default(0)
+  
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  @@unique([workspaceId, month])
+  @@index([workspaceId])
+  @@index([month])
+}
+
+model AIQuotaLimit {
+  id                    String                @id @default(cuid())
+  workspaceId           String                @unique
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade, name: "AIQuotaLimitWorkspace")
+  
+  // Plan & limits
+  planType              String                // free, pro, enterprise
+  monthlyTokenLimit     Int
+  dailyTokenLimit       Int?
+  
+  // Current usage
+  monthlyTokenUsed      Int                   @default(0)
+  dailyTokenUsed        Int                   @default(0)
+  
+  // Limits
+  softLimit             Boolean               @default(false)
+  hardLimit             Boolean               @default(true)
+  
+  // Reset schedule
+  monthlyResetDate      DateTime
+  lastResetAt           DateTime              @default(now())
+  
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  @@index([workspaceId])
+  @@index([planType])
+}
+
+model AIProviderHealth {
+  id                    String                @id @default(cuid())
+  providerId            String                @unique
+  provider              AIProvider            @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  
+  // Health metrics
+  isHealthy             Boolean               @default(true)
+  lastCheckAt           DateTime              @default(now())
+  responseTimeMs        Int?
+  errorRate             Decimal               @db.Decimal(5, 2) @default(0) // percentage
+  lastError             String?
+  
+  // Uptime
+  uptimePercent         Decimal               @db.Decimal(5, 2) @default(100)
+  checkCount            Int                   @default(0)
+  successCount          Int                   @default(0)
+  
+  // Budget tracking
+  monthlyBudgetUSD      Decimal?              @db.Decimal(12, 6)
+  monthlySpentUSD       Decimal               @db.Decimal(12, 6) @default(0)
+  
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+}
+
+model TokenUsageLog {
+  id                    String                @id @default(cuid())
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  jobId                 String?
+  job                   AIJob?                @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  
+  // Token details
+  inputTokens           Int
+  outputTokens          Int
+  totalTokens           Int
+  
+  // Cost tracking
+  provider              String
+  model                 String
+  costUSD               Decimal               @db.Decimal(10, 6)
+  
+  // Timestamp
+  loggedAt              DateTime              @default(now())
+
+  @@index([workspaceId])
+  @@index([jobId])
+  @@index([loggedAt])
+  @@index([provider])
+}
+
+model AIErrorLog {
+  id                    String                @id @default(cuid())
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  jobId                 String?
+  job                   AIJob?                @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  
+  // Error details
+  errorType             String
+  errorMessage          String                @db.Text
+  stackTrace            String?               @db.Text
+  provider              String
+  
+  // Context
+  context               Json?
+  severity              String                @default("error") // info, warning, error, critical
+  
+  createdAt             DateTime              @default(now())
+
+  @@index([workspaceId])
+  @@index([jobId])
+  @@index([severity])
+  @@index([createdAt])
+}
+
+model PromptTemplate {
+  id                    String                @id @default(cuid())
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  
+  // Template details
+  name                  String
+  description           String?
+  category              String?               // content, analysis, optimization, custom
+  
+  // Content
+  content               String                @db.Text
+  variables             Json?                 // Array of variable names and types
+  
+  // Model preference
+  preferredProvider     String?
+  preferredModel        String?
+  
+  // Settings
+  temperature           Float?
+  maxTokens             Int?
+  topP                  Float?
+  
+  // Status
+  isActive              Boolean               @default(true)
+  currentVersion        Int                   @default(1)
+  
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  versions              PromptVersion[]
+  executions            PromptExecution[]
+
+  @@unique([workspaceId, name])
+  @@index([workspaceId])
+  @@index([category])
+}
+
+model PromptVersion {
+  id                    String                @id @default(cuid())
+  promptTemplateId      String
+  promptTemplate        PromptTemplate        @relation(fields: [promptTemplateId], references: [id], onDelete: Cascade)
+  
+  // Version
+  version               Int
+  content               String                @db.Text
+  variables             Json?
+  
+  // Changelog
+  changeLog             String?               @db.Text
+  
+  createdAt             DateTime              @default(now())
+  createdBy             String?
+
+  @@unique([promptTemplateId, version])
+  @@index([promptTemplateId])
+}
+
+model PromptExecution {
+  id                    String                @id @default(cuid())
+  promptTemplateId      String
+  promptTemplate        PromptTemplate        @relation(fields: [promptTemplateId], references: [id], onDelete: Cascade)
+  jobId                 String                @unique
+  job                   AIJob                 @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  
+  // Execution details
+  renderedPrompt        String                @db.Text
+  variables             Json?
+  
+  // Model used
+  modelUsed             String
+  temperature           Float?
+  maxTokens             Int?
+  
+  // Results
+  response              String?               @db.Text
+  tokensUsed            Int?
+  costUSD               Decimal?              @db.Decimal(10, 6)
+  
+  createdAt             DateTime              @default(now())
+
+  @@index([promptTemplateId])
+  @@index([jobId])
+}
+
+model AIWorkflow {
+  id                    String                @id @default(cuid())
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  
+  // Workflow details
+  name                  String
+  description           String?
+  status                String                @default("active") // active, paused, archived
+  
+  // Definition
+  steps                 Json                  // Array of workflow steps
+  config                Json?                 // Workflow configuration
+  
+  // Execution tracking
+  executionCount        Int                   @default(0)
+  lastExecutedAt        DateTime?
+  
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  // Relations
+  executions            WorkflowExecution[]
+
+  @@index([workspaceId])
+  @@index([status])
+}
+
+model WorkflowExecution {
+  id                    String                @id @default(cuid())
+  workflowId            String
+  workflow              AIWorkflow            @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  // Execution tracking
+  status                String                @default("queued") // queued, running, streaming, retrying, completed, failed, cancelled, paused
+  currentStep           Int                   @default(0)
+  stepResults           Json?
+  
+  // Progress
+  progress              Int                   @default(0)
+  
+  // Timing
+  startedAt             DateTime?
+  completedAt           DateTime?
+  retryCount            Int                   @default(0)
+  
+  // Error handling
+  error                 String?
+  errorStep             Int?
+  
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+
+  @@index([workflowId])
+  @@index([workspaceId])
+  @@index([userId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+
