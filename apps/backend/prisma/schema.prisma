@@ -38,6 +38,7 @@ model User {
   featureFlagAccess     FeatureFlagAccess[]
   aiJobs                AIJob[]
   workflowExecutions    WorkflowExecution[]
+  websiteAudits         WebsiteAudit[]
 
   @@index([email])
   @@index([createdAt])
@@ -141,6 +142,7 @@ model Workspace {
   promptTemplates       PromptTemplate[]
   workflows             AIWorkflow[]
   workflowExecutions    WorkflowExecution[]
+  websiteAudits         WebsiteAudit[]
 
   @@unique([organizationId, slug])
   @@index([organizationId])
@@ -874,5 +876,389 @@ model WorkflowExecution {
   @@index([status])
   @@index([createdAt])
 }
+
+// ============================================================================
+// CRAWLER & SCREENSHOT INTELLIGENCE
+// ============================================================================
+
+model WebsiteAudit {
+  id                    String                @id @default(cuid())
+  workspaceId           String
+  workspace             Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId                String
+  user                  User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  // Target
+  domain                String
+  url                   String
+  
+  // Configuration
+  crawlMode             String                @default("standard") // quick, standard, deep, exhaustive
+  maxPages              Int                   @default(100)
+  crawlMobileVersion    Boolean               @default(false)
+  includeScreenshots    Boolean               @default(true)
+  
+  // Status
+  status                String                @default("queued") // queued, initializing, crawling, capturing, processing, analyzing, completed, failed, cancelled
+  progress              Int                   @default(0) // 0-100
+  
+  // Results
+  totalPages            Int                   @default(0)
+  screenshotCount       Int                   @default(0)
+  issueCount            Int                   @default(0)
+  
+  // Timing
+  createdAt             DateTime              @default(now())
+  startedAt             DateTime?
+  completedAt           DateTime?
+  estimatedDurationMs   Int?
+  
+  // Error
+  error                 String?               @db.Text
+  
+  // Relations
+  crawlSessions         CrawlSession[]
+  pages                 CrawlPage[]
+  screenshots           Screenshot[]
+  auditEvents           AuditEvent[]
+  auditProgress         AuditProgress?
+
+  @@index([workspaceId])
+  @@index([domain])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model CrawlSession {
+  id                    String                @id @default(cuid())
+  auditId               String
+  audit                 WebsiteAudit          @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  
+  // Session details
+  sessionNumber         Int
+  startUrl              String
+  robotsTxtContent      String?               @db.Text
+  sitemapUrls           String[]              // JSON array
+  
+  // Discovery
+  discoveredLinks       Int                   @default(0)
+  crawledPages          Int                   @default(0)
+  
+  // Timing
+  startedAt             DateTime              @default(now())
+  completedAt           DateTime?
+  durationMs            Int?
+  
+  // Status
+  status                String                @default("active") // active, completed, failed
+  
+  createdAt             DateTime              @default(now())
+
+  // Relations
+  pages                 CrawlPage[]
+  links                 CrawlLink[]
+  errors                CrawlError[]
+
+  @@index([auditId])
+  @@index([status])
+}
+
+model CrawlPage {
+  id                    String                @id @default(cuid())
+  auditId               String
+  audit                 WebsiteAudit          @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  sessionId             String
+  session               CrawlSession          @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  // URL
+  url                   String
+  canonicalUrl          String?
+  
+  // Crawl metadata
+  statusCode            Int?
+  contentType           String?
+  contentLength         Int?
+  
+  // Page properties
+  title                 String?
+  metaDescription       String?
+  metaRobots            String?
+  noindex               Boolean               @default(false)
+  nofollow              Boolean               @default(false)
+  
+  // Structure
+  h1Count               Int                   @default(0)
+  h2Count               Int                   @default(0)
+  headings              Json?                 // Array of heading data
+  
+  // Data extraction
+  schemaData            Json?
+  openGraphData         Json?
+  twitterCardData       Json?
+  structuredData        Json?
+  
+  // Media
+  imageCount            Int                   @default(0)
+  imageData             Json?
+  
+  // Links
+  internalLinks         Int                   @default(0)
+  externalLinks         Int                   @default(0)
+  hreflangs             Json?
+  
+  // Crawl details
+  loadTimeMs            Int?
+  crawledAt             DateTime              @default(now())
+  
+  // Relations
+  screenshots           Screenshot[]
+  links                 CrawlLink[]          @relation("SourcePage")
+
+  @@unique([auditId, url])
+  @@index([auditId])
+  @@index([url])
+  @@index([statusCode])
+}
+
+model CrawlLink {
+  id                    String                @id @default(cuid())
+  sessionId             String
+  session               CrawlSession          @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  sourcePageId          String
+  sourcePage            CrawlPage             @relation(fields: [sourcePageId], references: [id], onDelete: Cascade, name: "SourcePage")
+  
+  // Link
+  targetUrl             String
+  anchorText            String?
+  rel                   String?
+  isInternal            Boolean
+  
+  // Status
+  isFollowable          Boolean               @default(true)
+  httpStatus            Int?
+  
+  discoveredAt          DateTime              @default(now())
+
+  @@index([sessionId])
+  @@index([sourcePageId])
+  @@index([targetUrl])
+}
+
+model CrawlError {
+  id                    String                @id @default(cuid())
+  sessionId             String
+  session               CrawlSession          @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  
+  // Error details
+  url                   String?
+  errorType             String
+  errorMessage          String                @db.Text
+  statusCode            Int?
+  
+  // Context
+  context               Json?
+  
+  occurredAt            DateTime              @default(now())
+
+  @@index([sessionId])
+  @@index([errorType])
+}
+
+model Screenshot {
+  id                    String                @id @default(cuid())
+  auditId               String
+  audit                 WebsiteAudit          @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  pageId                String
+  page                  CrawlPage             @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  
+  // URL & viewport
+  url                   String
+  viewportType          String                // desktop, mobile, tablet
+  viewportWidth         Int
+  viewportHeight        Int
+  
+  // File info
+  filename              String
+  storageKey            String
+  storageProvider       String                @default("s3") // s3, r2
+  storageUrl            String?
+  fileSize              Int?
+  contentHash           String?
+  
+  // Image metadata
+  imageWidth            Int?
+  imageHeight           Int?
+  blurHash              String?               // For progressive loading
+  
+  // Rendering
+  renderMode            String                @default("light") // light, dark
+  waitStrategy          String                @default("networkidle") // networkidle, load, domcontentloaded
+  renderTimeMs          Int?
+  
+  // Variants
+  hasThumbnail          Boolean               @default(false)
+  hasOptimized          Boolean               @default(false)
+  
+  // Processing status
+  processingStatus      String                @default("pending") // pending, processing, completed, failed
+  analysisStatus        String                @default("pending") // pending, processing, completed, failed
+  
+  // Relations
+  variants              ScreenshotVariant[]
+  annotations           ScreenshotAnnotation[]
+  visualIssues          VisualIssue[]
+  
+  createdAt             DateTime              @default(now())
+  processedAt           DateTime?
+
+  @@unique([auditId, pageId, viewportType])
+  @@index([auditId])
+  @@index([pageId])
+  @@index([viewportType])
+  @@index([processingStatus])
+}
+
+model ScreenshotVariant {
+  id                    String                @id @default(cuid())
+  screenshotId          String
+  screenshot            Screenshot            @relation(fields: [screenshotId], references: [id], onDelete: Cascade)
+  
+  // Variant type
+  variantType           String                // full, thumbnail, optimized, webp
+  
+  // File
+  filename              String
+  storageKey            String
+  contentHash           String?
+  fileSize              Int?
+  
+  // Dimensions
+  width                 Int?
+  height                Int?
+  
+  // Format
+  format                String                // jpg, png, webp
+  quality               Int?                  // For lossy formats
+  
+  createdAt             DateTime              @default(now())
+
+  @@index([screenshotId])
+  @@index([variantType])
+}
+
+model ScreenshotAnnotation {
+  id                    String                @id @default(cuid())
+  screenshotId          String
+  screenshot            Screenshot            @relation(fields: [screenshotId], references: [id], onDelete: Cascade)
+  
+  // Annotation
+  type                  String                // coordinate, region, element
+  coordinates           Json                  // { x, y, width, height, etc }
+  
+  // Content
+  label                 String?
+  description           String?               @db.Text
+  metadata              Json?
+  
+  // Issue reference
+  severity              String?               // low, medium, high, critical
+  category              String?
+  
+  createdAt             DateTime              @default(now())
+
+  @@index([screenshotId])
+  @@index([type])
+}
+
+model VisualIssue {
+  id                    String                @id @default(cuid())
+  auditId               String
+  audit                 WebsiteAudit          @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  screenshotId          String
+  screenshot            Screenshot            @relation(fields: [screenshotId], references: [id], onDelete: Cascade)
+  
+  // Issue classification
+  issueType             String
+  severity              String                @default("medium") // low, medium, high, critical
+  category              String                // layout, typography, spacing, contrast, etc
+  
+  // Detection
+  coordinates           Json?                 // Visual location
+  affectedElements      Json?                 // DOM selectors
+  
+  // Details
+  title                 String
+  description           String                @db.Text
+  recommendation        String?               @db.Text
+  
+  // Context
+  metadata              Json?
+  
+  // Status
+  status                String                @default("open") // open, acknowledged, fixed, ignored
+  
+  detectedAt            DateTime              @default(now())
+  resolvedAt            DateTime?
+
+  @@index([auditId])
+  @@index([screenshotId])
+  @@index([severity])
+  @@index([category])
+}
+
+model AuditEvent {
+  id                    String                @id @default(cuid())
+  auditId               String
+  audit                 WebsiteAudit          @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  
+  // Event details
+  eventType             String
+  status                String?
+  
+  // Progress
+  pagesProcessed        Int?
+  totalPages            Int?
+  
+  // Message
+  message               String?
+  metadata              Json?
+  
+  occurredAt            DateTime              @default(now())
+
+  @@index([auditId])
+  @@index([eventType])
+  @@index([occurredAt])
+}
+
+model AuditProgress {
+  id                    String                @id @default(cuid())
+  auditId               String                @unique
+  audit                 WebsiteAudit          @relation(fields: [auditId], references: [id], onDelete: Cascade)
+  
+  // Phase tracking
+  currentPhase          String                // crawling, capturing, processing, analyzing
+  phaseProgress         Int                   @default(0) // 0-100
+  overallProgress       Int                   @default(0) // 0-100
+  
+  // Counts
+  pagesDiscovered       Int                   @default(0)
+  pagesCrawled          Int                   @default(0)
+  screenshotsCaptured   Int                   @default(0)
+  issuesDetected        Int                   @default(0)
+  
+  // Timing
+  estimatedTimeMs       Int?
+  elapsedTimeMs         Int?
+  
+  // Current activity
+  currentUrl            String?
+  lastActivityAt        DateTime              @default(now())
+  
+  updatedAt             DateTime              @updatedAt
+
+  @@index([auditId])
+}
+
+
 
 
